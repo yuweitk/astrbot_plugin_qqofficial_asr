@@ -313,7 +313,7 @@ def _patch_webhook_handle_callback(context: Context) -> None:
     PLUGIN_NAME,
     "yuweitk",
     "QQ官方内置ASR语音识别",
-    "0.5.1",
+    "0.5.2",
 )
 class QQOfficialAsrPlugin(Star):
 
@@ -325,7 +325,7 @@ class QQOfficialAsrPlugin(Star):
 
     async def initialize(self) -> None:
         logger.info(
-            f"{LOG_TAG} v0.5.1 已加载 "
+            f"{LOG_TAG} v0.5.2 已加载 "
             f"(asr={'启用' if self.config.get('enable_asr', True) else '关闭'}, "
             f"新版适配器raw_data={'是' if _detect_new_adapter() else '否'})"
         )
