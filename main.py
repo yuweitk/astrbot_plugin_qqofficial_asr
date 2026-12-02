@@ -15,6 +15,7 @@ AstrBot 插件: QQ官方内置ASR语音识别
 from __future__ import annotations
 
 import json
+import inspect
 import threading
 import time
 
@@ -190,6 +191,21 @@ def _patch_connection_state_parsers() -> None:
         _patched_parsers.add(parser_name)
 
 
+def _accepts_kwarg(func, name: str) -> bool:
+    """判断被 patch 的原函数是否接受某个关键字参数。
+
+    AstrBot 各版本签名不同(如 4.30.0 已移除 force_group_mention),
+    必须按实际签名透传,否则会抛 TypeError 打断整条消息处理流程。
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _patch_parse_from_qqofficial() -> None:
     try:
         from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import (
@@ -201,31 +217,60 @@ def _patch_parse_from_qqofficial() -> None:
     orig = QQOfficialPlatformAdapter._parse_from_qqofficial
     if getattr(orig, "_qq_asr_patched", False):
         return
-    async def patched(message, msg_type, force_group_mention=False, **kwargs):
-        abm = await orig(message, msg_type, force_group_mention=force_group_mention, **kwargs)
-        if _APPLY_ASR:
-            raw_atts = None
-            # 新 AstrBot: 直接从 message.raw_data 读取，无需缓存
-            if _HAS_RAW_DATA:
-                raw_data = getattr(message, "raw_data", None)
-                if isinstance(raw_data, dict):
-                    raw_atts = raw_data.get("attachments")
-            else:
-                # 旧 AstrBot: 从缓存获取
-                mid = str(getattr(abm, "message_id", "") or "")
-                raw_atts = _pop_raw_attachments(mid)
+    # 原函数是否为 staticmethod(新版是);若不是则说明是旧版实例方法,需按 self 绑定调用
+    _is_static = isinstance(
+        inspect.getattr_static(QQOfficialPlatformAdapter, "_parse_from_qqofficial"),
+        staticmethod,
+    )
 
-            if raw_atts:
-                ts = _extract_asr_from_attachments(raw_atts)
-                if ts:
-                    for t in ts:
-                        abm.message.append(Plain(f"[语音转文字] {t}"))
-                    blk = "\n".join(f"[语音转文字] {t}" for t in ts)
-                    abm.message_str = f"{abm.message_str}\n{blk}" if abm.message_str else blk
+    async def patched(*args, **kwargs):
+        # 只透传原函数签名真正支持的参数,多余的一律丢弃,避免 TypeError
+        safe_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k == "bot" or _accepts_kwarg(orig, k)
+        }
+        try:
+            abm = await orig(*args, **safe_kwargs)
+        except TypeError:
+            # 兜底:签名仍不兼容时退化为只传位置参数,保证消息不被吞掉
+            logger.warning(
+                f"{LOG_TAG} _parse_from_qqofficial 参数不兼容, 降级为位置参数调用",
+                exc_info=True,
+            )
+            abm = await orig(*args)
+        if _APPLY_ASR:
+            try:
+                raw_atts = None
+                message = args[0] if args else kwargs.get("message")
+                if _HAS_RAW_DATA:
+                    raw_data = getattr(message, "raw_data", None)
+                    if isinstance(raw_data, dict):
+                        raw_atts = raw_data.get("attachments")
+                else:
+                    mid = str(getattr(abm, "message_id", "") or "")
+                    raw_atts = _pop_raw_attachments(mid)
+
+                if raw_atts:
+                    ts = _extract_asr_from_attachments(raw_atts)
+                    if ts:
+                        for t in ts:
+                            abm.message.append(Plain(f"[语音转文字] {t}"))
+                        blk = "\n".join(f"[语音转文字] {t}" for t in ts)
+                        abm.message_str = (
+                            f"{abm.message_str}\n{blk}" if abm.message_str else blk
+                        )
+            except Exception:
+                # ASR 注入失败绝不能影响消息投递
+                logger.warning(f"{LOG_TAG} ASR 注入失败, 已忽略", exc_info=True)
         return abm
+
     patched._qq_asr_patched = True
-    QQOfficialPlatformAdapter._parse_from_qqofficial = staticmethod(patched)
-    logger.info(f"{LOG_TAG} 已 patch _parse_from_qqofficial")
+    if _is_static:
+        QQOfficialPlatformAdapter._parse_from_qqofficial = staticmethod(patched)
+    else:
+        QQOfficialPlatformAdapter._parse_from_qqofficial = patched
+    logger.info(f"{LOG_TAG} 已 patch _parse_from_qqofficial (staticmethod={_is_static})")
 
 
 def _patch_webhook_handle_callback(context: Context) -> None:
@@ -252,7 +297,7 @@ def _patch_webhook_handle_callback(context: Context) -> None:
                 if mid and _APPLY_ASR and d.get("attachments"):
                     _store_raw_attachments(str(mid), d.get("attachments"))
         except Exception:
-            pass
+            logger.warning(f"{LOG_TAG} webhook 预捕获失败, 已忽略", exc_info=True)
         return await orig(self, request)
     patched_handle._qq_asr_patched = True
     QQOfficialWebhook.handle_callback = patched_handle
